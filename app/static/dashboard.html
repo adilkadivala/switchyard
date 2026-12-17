@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LLM Gateway · Dashboard</title>
+<link rel="stylesheet" href="/static/style.css">
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
+</head>
+<body>
+<header>
+  <h1>LLM Gateway</h1>
+  <nav><a href="/">Playground</a><a href="/dashboard" class="on">Dashboard</a><a href="/docs">API</a></nav>
+  <span class="meta" id="meta">loading…</span>
+</header>
+<main>
+  <section class="kpis" id="kpis"></section>
+  <section class="grid">
+    <div class="card"><h2>Cumulative cost <small>routed vs always-Opus, same tokens</small></h2><div class="chart"><canvas id="cost"></canvas></div></div>
+    <div class="card"><h2>Route mix <small>which model (or cache) answered</small></h2><div class="chart"><canvas id="mix"></canvas></div></div>
+    <div class="card"><h2>Latency <small>p50 / p95 by model, ms</small></h2><div class="chart"><canvas id="lat"></canvas></div></div>
+    <div class="card"><h2>Circuit breakers &amp; budget</h2>
+      <table id="breakers"><thead><tr><th>Model</th><th>State</th><th>Window calls</th><th>Failure rate</th><th>Re-opens in</th></tr></thead><tbody></tbody></table>
+      <p class="note" id="budget"></p>
+      <table id="errors"><thead><tr><th>Errors by kind</th><th>Count</th></tr></thead><tbody></tbody></table>
+    </div>
+    <div class="card full"><h2>Recent requests</h2>
+      <div style="overflow:auto"><table id="recent"><thead><tr>
+        <th>Time</th><th>Key</th><th>Policy</th><th>Complexity</th><th>Served by</th><th>Cache</th><th>Tries</th><th>Tokens in/out</th><th>Cost</th><th>Opus cost</th><th>Latency</th><th>Status</th><th>Why</th>
+      </tr></thead><tbody></tbody></table></div>
+    </div>
+  </section>
+</main>
+<script>
+const COLORS = {"claude-haiku-5-5": "#0f766e", "claude-sonnet-5-5": "#2563eb", "claude-opus-5-5": "#7c3aed", "cache": "#ca8a04", "cache:exact": "#ca8a04", "cache:semantic": "#eab308"};
+const short = m => (m || "").replace("claude-", "").replace("-5-5", "");
+const usd = v => v == null ? "–" : (v < 0.01 ? "$" + v.toFixed(5) : "$" + v.toFixed(3));
+const cls = m => m && m.startsWith("cache") ? "m-cache" : "m-" + short(m);
+Chart.defaults.font.family = getComputedStyle(document.documentElement).fontFamily;
+Chart.defaults.font.size = 11;
+Chart.defaults.color = "#6b6b66";
+let charts = {};
+
+function upsert(id, cfg) {
+  if (charts[id]) { charts[id].data = cfg.data; charts[id].update("none"); return; }
+  charts[id] = new Chart(document.getElementById(id), cfg);
+}
+
+function kpi(label, value, sub) {
+  return `<div class="kpi"><div class="label">${label}</div><div class="value">${value}</div><div class="sub">${sub || ""}</div></div>`;
+}
+
+async function refresh() {
+  const r = await fetch("/v1/stats"); const d = await r.json(); const s = d.summary;
+  document.getElementById("meta").textContent = `provider: ${d.provider} · updated ${new Date().toLocaleTimeString()}`;
+  document.getElementById("kpis").innerHTML =
+    kpi("Requests", s.requests, `${s.ok} ok · ${s.errors} errors`) +
+    kpi("Spend", usd(s.cost_usd), `incl. router judge`) +
+    kpi("Always-Opus would cost", usd(s.baseline_cost_usd), `same token counts`) +
+    kpi("Saved", s.saved_pct + "%", usd(s.saved_usd)) +
+    kpi("Cache hit rate", (100 * s.cache_hit_rate).toFixed(1) + "%", `${s.exact_hits} exact · ${s.semantic_hits} semantic`) +
+    kpi("p50 / p95 latency", `${d.latency.overall.p50 ?? "–"} / ${d.latency.overall.p95 ?? "–"}`, "ms, all successful requests") +
+    kpi("Fallback rate", (100 * s.fallback_rate).toFixed(1) + "%", "served by a model other than the routed one");
+
+  upsert("cost", { type: "line", data: { labels: d.series.map(p => p.i), datasets: [
+      { label: "Routed (actual)", data: d.series.map(p => p.cost), borderColor: "#c2410c", backgroundColor: "#c2410c", pointRadius: 0, borderWidth: 2 },
+      { label: "Always Opus", data: d.series.map(p => p.baseline), borderColor: "#7c3aed", backgroundColor: "#7c3aed", borderDash: [5, 4], pointRadius: 0, borderWidth: 2 } ] },
+    options: { maintainAspectRatio: false, interaction: { mode: "index", intersect: false },
+      scales: { x: { title: { display: true, text: "request #" }, grid: { display: false } }, y: { ticks: { callback: v => "$" + v } } },
+      plugins: { legend: { position: "bottom", labels: { boxWidth: 12 } } } } });
+
+  const mixKeys = Object.keys(d.route_mix);
+  upsert("mix", { type: "doughnut", data: { labels: mixKeys.map(k => k.startsWith("cache") ? k : short(k)),
+      datasets: [{ data: mixKeys.map(k => d.route_mix[k]), backgroundColor: mixKeys.map(k => COLORS[k] || "#a8a29e"), borderColor: "#fff", borderWidth: 2 }] },
+    options: { maintainAspectRatio: false, cutout: "62%", plugins: { legend: { position: "right", labels: { boxWidth: 12 } } } } });
+
+  const lk = Object.keys(d.latency.by_model);
+  upsert("lat", { type: "bar", data: { labels: lk.map(k => k === "cache" ? "cache" : short(k)), datasets: [
+      { label: "p50", data: lk.map(k => d.latency.by_model[k].p50), backgroundColor: lk.map(k => (COLORS[k] || "#a8a29e") + "99"), borderRadius: 3 },
+      { label: "p95", data: lk.map(k => d.latency.by_model[k].p95), backgroundColor: lk.map(k => COLORS[k] || "#a8a29e"), borderRadius: 3 } ] },
+    options: { maintainAspectRatio: false, scales: { x: { grid: { display: false } } }, plugins: { legend: { position: "bottom", labels: { boxWidth: 12 } } } } });
+
+  document.querySelector("#breakers tbody").innerHTML = d.breakers.map(b =>
+    `<tr><td class="${cls(b.model)}">${short(b.model)}</td><td><span class="pill ${b.state}">${b.state.replace("_", "-")}</span></td><td>${b.window_calls}</td><td>${(100 * b.window_failure_rate).toFixed(0)}%</td><td>${b.reopens_in_s != null ? b.reopens_in_s + "s" : "–"}</td></tr>`).join("");
+  const bud = d.budget;
+  document.getElementById("budget").textContent = `Global spend cap: ${usd(bud.global_spent_usd)} of $${bud.global_cap_usd.toFixed(2)} used (${usd(bud.global_remaining_usd)} left).`;
+  const ek = Object.entries(d.errors);
+  document.querySelector("#errors tbody").innerHTML = ek.length ? ek.map(([k, v]) => `<tr><td>${k}</td><td>${v}</td></tr>`).join("") : `<tr><td class="note">none</td><td></td></tr>`;
+
+  document.querySelector("#recent tbody").innerHTML = d.recent.map(r => {
+    const served = r.cache && r.cache !== "none" ? "cache:" + r.cache : r.served_model;
+    return `<tr><td>${new Date(r.ts * 1000).toLocaleTimeString()}</td><td>${r.api_key}</td><td>${r.policy || ""}</td><td>${r.complexity || "–"}</td>
+      <td class="${cls(served)}">${served && served.startsWith("cache") ? r.cache : short(served) || "–"}${r.fallback_used ? " ↺" : ""}</td><td>${r.cache || ""}</td><td>${r.attempts ?? ""}</td>
+      <td>${r.input_tokens ?? 0}/${r.output_tokens ?? 0}</td><td>${usd(r.cost_usd)}</td><td>${usd(r.baseline_cost_usd)}</td><td>${r.latency_ms ? Math.round(r.latency_ms) + "ms" : ""}</td>
+      <td class="${r.status === 200 ? "" : "err"}">${r.status}${r.error_kind ? " " + r.error_kind : ""}${r.chaos ? " ⚡" : ""}</td><td class="wrap">${r.reason || ""}</td></tr>`;
+  }).join("");
+}
+refresh(); setInterval(refresh, 5000);
+</script>
+</body>
+</html>

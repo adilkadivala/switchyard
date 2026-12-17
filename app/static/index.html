@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LLM Gateway · Playground</title>
+<link rel="stylesheet" href="/static/style.css">
+<script src="/config.js"></script>
+</head>
+<body>
+<header>
+  <h1>LLM Gateway</h1>
+  <nav><a href="/" class="on">Playground</a><a href="/dashboard">Dashboard</a><a href="/docs">API</a></nav>
+  <span class="meta">Routes each request to Claude Haiku, Sonnet or Opus by complexity, with caching, fallbacks and spend caps.</span>
+</header>
+<main>
+  <section class="grid">
+    <div class="card">
+      <h2>Request</h2>
+      <div class="examples">
+        <button class="secondary" data-p="What is the capital of Australia?">simple</button>
+        <button class="secondary" data-p="What's the capital city of Australia?">near-duplicate (semantic cache)</button>
+        <button class="secondary" data-p="Explain the difference between a process and a thread, with an example of when you would pick each.">moderate</button>
+        <button class="secondary" data-p="Design a rate limiter for a multi-region API gateway. Analyze the trade-offs between token bucket and sliding window, handle clock skew between regions, and explain how you would prove it never admits more than the global limit.">complex</button>
+        <button class="secondary" data-p="My email is jane.doe@example.com and my phone is 415-555-0134. Write a two-line polite out-of-office reply.">PII</button>
+      </div>
+      <label for="prompt">Prompt</label>
+      <textarea id="prompt">What is the capital of Australia?</textarea>
+      <div class="row">
+        <div><label for="policy">Routing policy</label>
+          <select id="policy"><option value="auto">auto (complexity)</option><option value="cheapest">cheapest</option><option value="best">best</option><option value="latency">latency SLO</option></select></div>
+        <div><label for="model">Model</label>
+          <select id="model"><option value="auto">auto (router decides)</option><option value="haiku">pin: haiku</option><option value="sonnet">pin: sonnet</option><option value="opus">pin: opus</option></select></div>
+        <div><label for="slo">Latency SLO (ms)</label><input id="slo" type="number" value="3000"></div>
+      </div>
+      <div class="row">
+        <div><label for="chaos">Chaos (x-chaos header)</label>
+          <select id="chaos">
+            <option value="">off</option>
+            <option value="error=1;models=opus">Opus always fails → fallback</option>
+            <option value="error=0.5">50% errors everywhere</option>
+            <option value="latency=1500">+1.5s latency</option>
+            <option value="error=1">every model fails → degraded mode</option>
+          </select></div>
+        <div><label for="stream">Streaming</label><select id="stream"><option value="1">on (SSE)</option><option value="">off</option></select></div>
+        <div><label for="key">API key</label><input id="key"></div>
+      </div>
+      <p style="margin-top:14px"><button id="send">Send</button> <button id="dry" class="secondary">Route only (no model call)</button></p>
+      <p class="note" id="limits"></p>
+    </div>
+    <div class="card">
+      <h2>Response <small id="badge"></small></h2>
+      <div class="out" id="out"></div>
+      <label>Gateway metadata</label>
+      <pre class="json" id="meta">{}</pre>
+    </div>
+    <div class="card full">
+      <h2>Use it from code</h2>
+      <p class="note">The endpoint speaks the Anthropic Messages API. Point the Anthropic SDK at it and use a gateway key as the API key.</p>
+<pre class="json">import anthropic
+client = anthropic.Anthropic(base_url="<span id="base"></span>", api_key="<span id="k2"></span>")
+msg = client.messages.create(
+    model="auto",   # or haiku | sonnet | opus
+    max_tokens=400,
+    messages=[{"role": "user", "content": "Summarise the CAP theorem in two sentences."}],
+    extra_body={"routing": {"policy": "auto"}},   # auto | cheapest | best | latency
+)
+print(msg.content[0].text)</pre>
+    </div>
+  </section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const cfg = window.GATEWAY || {};
+$("key").value = cfg.demoKey || "";
+$("base").textContent = location.origin;
+$("k2").textContent = cfg.demoKey || "YOUR_KEY";
+$("limits").textContent = `Demo key limits: ${cfg.demoRpm} requests/min, max_tokens ${cfg.demoMaxTokens}, small daily budget and a hard global spend cap.`;
+document.querySelectorAll(".examples button").forEach(b => b.onclick = () => { $("prompt").value = b.dataset.p; });
+
+function body() {
+  const b = { model: $("model").value, max_tokens: cfg.demoMaxTokens || 512,
+    messages: [{ role: "user", content: $("prompt").value }],
+    routing: { policy: $("policy").value, latency_slo_ms: +$("slo").value || undefined } };
+  if ($("stream").value) b.stream = true;
+  return b;
+}
+function headers() {
+  const h = { "content-type": "application/json", "x-api-key": $("key").value };
+  if ($("chaos").value) h["x-chaos"] = $("chaos").value;
+  return h;
+}
+function badge(meta) {
+  if (!meta) return "";
+  const m = (meta.served_model || meta.model || "").replace("claude-", "");
+  return `${m}${meta.cache && meta.cache !== "none" ? " · cache:" + meta.cache : ""}${meta.cost_usd != null ? " · $" + meta.cost_usd.toFixed(6) : ""}${meta.latency_ms ? " · " + Math.round(meta.latency_ms) + "ms" : ""}`;
+}
+
+$("dry").onclick = async () => {
+  const b = body(); delete b.stream;
+  const r = await fetch("/v1/route", { method: "POST", headers: headers(), body: JSON.stringify(b) });
+  const d = await r.json();
+  $("out").textContent = r.ok ? `Would route to ${d.model}\n\n${d.trace.join("\n")}` : (d.error && d.error.message);
+  $("meta").textContent = JSON.stringify(d, null, 2); $("badge").textContent = r.ok ? badge(d) : "";
+};
+
+$("send").onclick = async () => {
+  $("send").disabled = true; $("out").textContent = ""; $("meta").textContent = "{}"; $("badge").textContent = "";
+  try {
+    const b = body();
+    const r = await fetch("/v1/messages", { method: "POST", headers: headers(), body: JSON.stringify(b) });
+    if (!r.ok) { const d = await r.json(); $("out").innerHTML = `<span class="err">${r.status}: ${d.error.message}</span>`; $("meta").textContent = JSON.stringify(d.gateway || d, null, 2); return; }
+    if (!b.stream) {
+      const d = await r.json();
+      $("out").textContent = d.content.filter(c => c.type === "text").map(c => c.text).join("");
+      $("meta").textContent = JSON.stringify(d.gateway, null, 2); $("badge").textContent = badge(d.gateway); return;
+    }
+    $("badge").textContent = (r.headers.get("x-gateway-model") || "").replace("claude-", "") + " · streaming…";
+    const reader = r.body.getReader(); const dec = new TextDecoder(); let buf = "";
+    while (true) {
+      const { value, done } = await reader.read(); if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let i;
+      while ((i = buf.indexOf("\n\n")) >= 0) {
+        const chunk = buf.slice(0, i); buf = buf.slice(i + 2);
+        const line = chunk.split("\n").find(l => l.startsWith("data: ")); if (!line) continue;
+        const ev = JSON.parse(line.slice(6));
+        if (ev.type === "content_block_delta" && ev.delta.type === "text_delta") $("out").textContent += ev.delta.text;
+        if (ev.type === "error") $("out").innerHTML += `<span class="err">\n${ev.error.message}</span>`;
+        if (ev.type === "gateway") { $("meta").textContent = JSON.stringify(ev.gateway, null, 2); $("badge").textContent = badge(ev.gateway); }
+      }
+    }
+  } catch (e) { $("out").innerHTML = `<span class="err">${e}</span>`; }
+  finally { $("send").disabled = false; }
+};
+</script>
+</body>
+</html>
