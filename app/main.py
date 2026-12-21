@@ -56,7 +56,7 @@ def create_app(settings: Settings | None = None, gateway: Gateway | None = None)
         if task and not task.done():
             task.cancel()
 
-    app = FastAPI(title="LLM Gateway", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="Switchyard - LLM gateway", version="0.1.0", lifespan=lifespan)
     app.state.gateway = gateway or build_gateway(settings)
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
     app.state.settings = settings

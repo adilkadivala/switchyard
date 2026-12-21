@@ -1,5 +1,5 @@
 [project]
-name = "llm-gateway"
+name = "switchyard"
 version = "0.1.0"
 description = "AI gateway with model routing for cost, quality and latency (Claude Haiku/Sonnet/Opus)"
 readme = "README.md"

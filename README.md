@@ -1,4 +1,4 @@
-# LLM Gateway: model routing for cost, quality and latency
+# Switchyard: LLM gateway with model routing for cost, quality and latency
 
 An AI gateway that sits in front of Claude and decides, per request, whether **Claude Haiku 5.5**, **Claude Sonnet 5.5** or **Claude Opus 5.5** should answer. Around that decision it adds the things a production gateway needs: retries, circuit breakers, fallbacks, exact and semantic caching, prompt-caching passthrough, per-key rate limits and budgets, PII redaction, and per-request cost accounting with a live dashboard.
 
@@ -142,7 +142,7 @@ Without `ANTHROPIC_API_KEY`, the gateway runs a deterministic mock provider with
 
 ```bash
 uv run pytest -q                   # 67 tests, Anthropic calls mocked
-docker build -t llm-gateway . && docker run -p 8080:8080 --env-file .env llm-gateway
+docker build -t switchyard . && docker run -p 8080:8080 --env-file .env switchyard
 ```
 
 ## Deployment
