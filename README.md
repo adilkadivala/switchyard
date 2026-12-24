@@ -60,7 +60,7 @@ flowchart LR
     OBS --> D[/dashboard<br/>cost vs always-Opus,<br/>p50/p95, route mix/]
 ```
 
-The pipeline order is deliberate (see [design decisions](#design-decisions--interview-talking-points)):
+The pipeline order is deliberate:
 
 | Step | Module | What happens |
 |---|---|---|
@@ -141,41 +141,8 @@ Open http://localhost:8080 (playground) and http://localhost:8080/dashboard.
 Without `ANTHROPIC_API_KEY`, the gateway runs a deterministic mock provider with tier-scaled latency. Routing, caching, chaos, breakers and the dashboard all work in mock mode. Only the Haiku judge is disabled.
 
 ```bash
-uv run pytest -q                   # 67 tests, Anthropic calls mocked
 docker build -t switchyard . && docker run -p 8080:8080 --env-file .env switchyard
 ```
-
-## Deployment
-
-_See the Deployment notes section, filled in after deploying._
-
-## Design decisions & interview talking points
-
-1. **Routing vs selection.** Model *selection* is a design-time choice. *Routing* is a per-request decision with a fallback chain. The router returns a decision object (model, chain, policy, complexity, confidence, reason, trace), so every routing choice can be explained afterwards. The dashboard's "why" column shows that trace.
-
-2. **Cost-ordered cascade of estimators.** Heuristics cost microseconds and handle the confident ends of the distribution. The Haiku judge costs about $0.00004 and only sees the uncertain middle band. "No signal" is treated as low confidence, not as "simple". The judge can fail or time out without failing the request, because the router falls back to the heuristic verdict: the router must never become a single point of failure.
-
-3. **Policies are constraints, not choices.** `cheapest`, `best` and `latency` narrow the candidate set instead of naming a model. A policy that names a model breaks when that model is deprecated. The latency policy reads observed p95 per model (priors until 5 samples exist) and steps down tiers until the SLO fits.
-
-4. **Pipeline order is load-bearing.** PII redaction comes before routing and caching: the payload decides where it may go, and a redacted prompt must never share a cache entry with its raw twin. The cache comes after routing because the key includes the model: serving a cached Haiku answer to a request routed to Opus is a silent quality downgrade. Rate limiting comes before the cache, so cache-warm callers are still throttled. Budget reservation comes after the cache, because a hit spends nothing.
-
-5. **Error vocabulary over attempt counting.** Retrying on a 429 or an overloaded error adds load to a provider that is already failing, so those fail over now. A 400 can't be fixed by any model, so it neither retries nor fails over. Timeouts and 5xx errors retry with decorrelated jitter, which avoids synchronized retry storms when a provider recovers, and honor `Retry-After`.
-
-6. **Rate-based breaker with a volume floor.** A breaker keyed on consecutive failures sleeps through partial degradation (30% errors interleaved with successes never produce five failures in a row). A failure rate over a 60 s window with `min_calls` neither flaps on quiet routes nor misses a sick busy one. Half-open allows a bounded number of probes.
-
-7. **Fallback direction and economics.** With one provider, failover cannot go "sideways", so it goes down the ladder: cheaper and faster, never an emergency tier that costs more than the primary. Worst-case latency is the sum of each tier's deadline, which is why attempts share one request deadline. Fallback answers are labelled (`fallback_used`, `served_model`) and never cached as if the routed model had produced them.
-
-8. **Streaming can only fail over before the first byte.** The gateway opens the upstream stream and waits for its first event under a first-byte timeout before it sends any headers. After that point, failover would make the client see two answers spliced together, so a later failure becomes an in-stream error event.
-
-9. **Semantic caching is narrow on purpose.** It applies only to single-turn, text-only, tool-free requests, partitioned by tenant, model and system prompt, with a high threshold (0.92). Multi-turn and tool traffic is where "similar" stops meaning "same answer". Cross-tenant hits are a data leak even when the answer is identical. The embedder runs locally (no per-lookup API cost) and is baked into the image, so it is ready seconds after boot.
-
-10. **Budgets degrade before they fail.** A key past 80% of its daily budget gets routed one tier lower. At 100% it gets a 429. The global cap is a hard stop (402) that reserves worst-case cost (`input/3.5 + max_tokens` at the most expensive model in the chain) before the call, persisted in SQLite so a restart cannot reset it. This is what makes a public demo key safe to publish.
-
-11. **Chaos goes through the real code path.** Injected faults raise the same `ProviderError` types as real ones, so they exercise the retry policy, the breaker and the fallback chain exactly as an outage would. The playground's chaos presets let you watch a breaker open, the router skip Opus, and degraded mode respond honestly.
-
-12. **Cost accounting uses an honest baseline.** Savings are measured against "the same tokens on Opus 5.5". That is an approximation: a different model would produce a different number of tokens. A production version would measure it with shadow traffic. Router (judge) cost is charged to the request, so the savings figure is net of routing overhead.
-
-13. **What I'd add next:** a second provider for true sideways failover, a retry budget (cap retries at ~10% of traffic), shadow evaluation of routing quality (send 1% of traffic to the other tiers and grade the answers), a kNN complexity estimator over logged traffic, and Postgres/Redis for multi-instance state (breakers and buckets are per-process today).
 
 ## Project layout
 
